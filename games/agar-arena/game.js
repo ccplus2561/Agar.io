@@ -10,7 +10,7 @@
     worldHeight: 3600,
     startMass: 36,
     radiusScale: 3,
-    foodRadius: 2,
+    foodRadius: 3.6,
     foodMass: 1,
     foodCount: 900,
     maxFoodCount: 1100,
@@ -33,8 +33,8 @@
     splitPauseMs: 0,
     spawnProtectionMs: 3000,
     steerResponse: 16,
-    playerSpeed: 90,
-    botSpeed: 90,
+    playerSpeed: 220,
+    botSpeed: 220,
     botRespawnMs: 3000,
     botVisionBase: 620,
     botChaseMinMs: 4500,
@@ -2290,8 +2290,12 @@
     gradient.addColorStop(1, shadeColor(color, -28));
     sctx.fillStyle = gradient;
     sctx.beginPath();
-    sctx.arc(c, c, c, 0, Math.PI * 2);
+    sctx.arc(c, c, c - 1, 0, Math.PI * 2);
     sctx.fill();
+    // 加強養分的亮邊與對比，讓較大的養分在深色地圖上更容易辨識。
+    sctx.strokeStyle = "rgba(255, 255, 255, .78)";
+    sctx.lineWidth = 2.2;
+    sctx.stroke();
     foodSprites.set(color, sprite);
     return sprite;
   }
