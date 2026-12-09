@@ -5,36 +5,36 @@
   const GAME_ID = "agar-arena";
   const STORAGE_PREFIX = "agarArena:v1:";
   const CONFIG = Object.freeze({
-    worldWidth: 3000,
-    worldHeight: 2200,
-    startMass: 400,
-    radiusScale: 1.2,
-    foodRadius: 3.2,
-    foodMass: 12,
-    foodCount: 420,
-    maxFoodCount: 480,
+    // 世界尺度採用較小的單機練習場；質量與核心規則則對齊 Agar.io FFA。
+    worldWidth: 4200,
+    worldHeight: 3600,
+    startMass: 36,
+    radiusScale: 3,
+    foodRadius: 2,
+    foodMass: 1,
+    foodCount: 900,
+    maxFoodCount: 1100,
     botCount: 14,
     winMass: 4500,
     maxPlayerPieces: 16,
-    splitMinMass: 400,
+    splitMinMass: 36,
     mergeBaseMs: 30000,
-    mergePerMassMs: 1,
-    mergeMaxExtraMs: 8000,
-    eatRatio: 1.1,
-    dashEatRatio: 1.25,
+    mergeRadiusStepMs: 2000,
+    eatRatio: 1.25,
     launchMs: 450,
-    speedExponent: -0.3,
-    speedMinFactor: 0.3,
+    speedExponent: -0.14,
+    speedMinFactor: 0.35,
     speedMaxFactor: 1.5,
-    ejectMinMass: 400,
-    ejectCost: 144,
-    ejectMass: 120,
-    ejectSpeed: 460,
-    splitLaunchSpeed: 1800,
-    splitPauseMs: 280,
+    ejectMinMass: 32,
+    ejectCost: 12,
+    ejectMass: 16,
+    ejectSpeed: 340,
+    splitLaunchSpeed: 850,
+    splitPauseMs: 0,
+    spawnProtectionMs: 3000,
     steerResponse: 16,
-    playerSpeed: 190,
-    botSpeed: 190,
+    playerSpeed: 90,
+    botSpeed: 90,
     botRespawnMs: 3000,
     botVisionBase: 620,
     botChaseMinMs: 4500,
@@ -44,20 +44,22 @@
     botChaseCooldownMax: 16000,
     botMaxHuntersPerTarget: 2,
     botMaxHuntersOnPlayer: 2,
-    botSplitMinMass: 520,
+    botSplitMinMass: 120,
     botMaxPiecesPerTeam: 16,
-    botEjectMinMass: 720,
-    virusCount: 16,
-    maxVirusCount: 24,
-    virusMass: 1000,
-    virusEatMass: 1450,
-    virusMinFragments: 4,
+    botEjectMinMass: 36,
+    virusCount: 12,
+    maxVirusCount: 20,
+    virusMass: 100,
+    virusPopMass: 125,
+    virusMinFragments: 8,
     virusMassPerFragment: 300,
     virusFeedCount: 7,
-    massDecayStart: 1500,
-    massDecayRate: 0.002,
-    massDecayHighStart: 6000,
-    massDecayHighRate: 0.006,
+    virusShotSpeed: 340,
+    ejectIntervalMs: 80,
+    massDecayStart: 500,
+    massDecayRate: 0.0021,
+    massDecayHighStart: 25000,
+    massDecayHighRate: 0.0084,
     gridSize: 80,
     leaderboardRows: 6,
     palette: ["#55dfb1", "#56a9ff", "#b38aff", "#ff7a9e", "#ffc66e", "#8dd7e8"],
@@ -188,6 +190,8 @@
     pointer: { sx: 0, sy: 0, x: CONFIG.worldWidth / 2, y: CONFIG.worldHeight / 2, active: false },
     won: false,
     keys: new Set(),
+    ejectHeld: false,
+    lastEjectAt: 0,
     gameActive: false,
     paused: false,
     ended: false,
@@ -552,22 +556,24 @@
     return closestX * closestX + closestY * closestY;
   }
 
-  // 玩家與敵對 AI 使用相同吞噬規則：
-  // 直接覆蓋吞噬需大約 10%；分裂衝刺中的細胞需大約 25%。體型相近只會重疊。
-  function getEatRatio(big) {
-    const dashing = (big.launchUntil || 0) > performance.now();
-    return dashing ? CONFIG.dashEatRatio : CONFIG.eatRatio;
+  // FFA 的吞食倍率固定為 1.25；分裂衝刺不會降低或提高吞食資格。
+  function getEatRatio() {
+    return CONFIG.eatRatio;
   }
 
   function canEatCell(big, small) {
-    if (!big || !small || big.mass < small.mass * getEatRatio(big)) return false;
-    const captureDistance = Math.max(0, big.radius - small.radius * 0.3);
+    if (!big || !small || big.mass < small.mass * getEatRatio()) return false;
+    const now = performance.now();
+    if (now < (big.spawnProtectedUntil || 0) || now < (small.spawnProtectedUntil || 0)) return false;
+    // 必須有足夠的圓形覆蓋才會吞食，避免只擦到外緣便瞬間吃掉。
+    const captureDistance = Math.max(0, big.radius - small.radius * 0.35);
     return sweptDistanceSquared(big, small) <= captureDistance * captureDistance;
   }
 
-  // 合併冷卻：基本 30 秒，依總質量略微增加。
-  function getMergeDelay(totalMass) {
-    return CONFIG.mergeBaseMs + Math.min(CONFIG.mergeMaxExtraMs, Math.max(0, totalMass) * CONFIG.mergePerMassMs);
+  // FFA 自動合併：30 秒起，每 100 單位半徑再增加約 2 秒。
+  // 專案內半徑為縮放後的顯示單位，因此直接使用 √mass 保持質量比例。
+  function getMergeDelay(pieceMass) {
+    return CONFIG.mergeBaseMs + Math.sqrt(Math.max(0, pieceMass)) * CONFIG.mergeRadiusStepMs / 10;
   }
 
   // 質量越大移動越慢，質量越小移動越快（反比關係）。
@@ -621,14 +627,15 @@
       vx: options.vx || 0,
       vy: options.vy || 0,
       mergeAt: options.mergeAt || 0,
-      launchUntil: options.launchUntil || 0
+      launchUntil: options.launchUntil || 0,
+      spawnProtectedUntil: options.spawnProtectedUntil || 0
     };
   }
 
   function createBot(teamId) {
     const difficulty = getDifficultySettings();
     const mass = CONFIG.startMass;
-    const position = randomPointAwayFromPlayer(500);
+    const position = randomPointAwayFromPlayer(700);
     const color = CONFIG.palette[(teamId + 1) % CONFIG.palette.length];
     const skin = ALL_SKINS[(teamId * 3 + 2) % ALL_SKINS.length];
 
@@ -651,6 +658,7 @@
       steerX: 0,
       steerY: 0,
       mergeAt: 0,
+      spawnProtectedUntil: performance.now() + CONFIG.spawnProtectionMs,
       lastSplitAt: performance.now() - randomBetween(9000, 15000),
       lastEjectAt: performance.now() + randomBetween(2500, 6500),
       wanderAngle: randomBetween(0, Math.PI * 2),
@@ -702,7 +710,8 @@
     state.playerPieces = [createPlayerPiece(
       CONFIG.worldWidth / 2,
       CONFIG.worldHeight / 2,
-      CONFIG.startMass
+      CONFIG.startMass,
+      { spawnProtectedUntil: performance.now() + CONFIG.spawnProtectionMs }
     )];
     state.bots = Array.from({ length: getDifficultySettings().botCount }, (_, index) => createBot(index));
     state.foods = Array.from({ length: CONFIG.foodCount }, createFood);
@@ -1016,19 +1025,27 @@
     if (nextPaused) {
       state.pausedAt = nowMs;
     } else if (state.pausedAt) {
-      const shift = nowMs - state.pausedAt;
+      const pauseStartedAt = state.pausedAt;
+      const shift = nowMs - pauseStartedAt;
       state.pausedAt = 0;
+      state.runStartAt += shift;
       const shiftTimers = cell => {
-        ["mergeAt", "launchUntil", "stopUntil", "lastSplitAt", "lastEjectAt", "thinkAt"].forEach(key => {
-          if (cell[key]) cell[key] += shift;
+        // 只凍結暫停當下尚未到期的倒數；已到期的計時不會被重新啟動。
+        ["mergeAt", "launchUntil", "stopUntil", "spawnProtectedUntil", "lastEjectAt", "thinkAt"].forEach(key => {
+          if (cell[key] > pauseStartedAt) cell[key] += shift;
         });
+        // lastSplitAt 是起算時間，無論是否已到期都必須平移，才能凍結分裂冷卻。
+        if (cell.lastSplitAt) cell.lastSplitAt += shift;
       };
       state.playerPieces.forEach(shiftTimers);
       state.bots.forEach(shiftTimers);
-      state.botRespawns.forEach(entry => { entry.at += shift; });
+      state.botRespawns.forEach(entry => {
+        if (entry.at > pauseStartedAt) entry.at += shift;
+      });
     }
 
     state.paused = nextPaused;
+    if (state.paused) state.ejectHeld = false;
     dom.pauseOverlay.hidden = !state.paused;
     dom.pauseButton.textContent = state.paused ? "▶" : "Ⅱ";
 
@@ -1078,6 +1095,7 @@
     state.paused = false;
     state.ended = false;
     state.keys.clear();
+    state.ejectHeld = false;
     dom.gameScreen.hidden = true;
     dom.lobby.hidden = false;
     dom.pauseOverlay.hidden = true;
@@ -1097,7 +1115,7 @@
     };
   }
 
-  function splitPlayer() {
+  function splitPlayer(splitLevels = 1) {
     if (!state.gameActive || state.paused) return;
     if (state.playerPieces.length >= CONFIG.maxPlayerPieces) {
       showToast("細胞已達上限");
@@ -1107,48 +1125,60 @@
     const center = getPlayerCenter();
     const splitTarget = state.pointer.active ? getPointerWorld() : { x: center.x + 1, y: center.y };
     const now = performance.now();
-    const newPieces = [];
-    const mergeDelay = getMergeDelay(getTotalMass());
+    let totalCreated = 0;
 
-    state.playerPieces.slice().forEach(piece => {
-      if (state.playerPieces.length + newPieces.length >= CONFIG.maxPlayerPieces) return;
-      if (piece.mass < CONFIG.splitMinMass) return;
+    // Space：每顆可分裂細胞分裂一次；Q/R/Ctrl 依序再分裂新細胞。
+    // 接近 16 顆上限時依最大質量優先，避免小細胞先佔滿名額。
+    for (let level = 0; level < splitLevels; level += 1) {
+      let slots = CONFIG.maxPlayerPieces - state.playerPieces.length;
+      if (slots <= 0) break;
+      const candidates = state.playerPieces.slice().sort((a, b) => b.mass - a.mass);
+      let createdThisLevel = 0;
 
-      const halfMass = piece.mass / 2;
-      // 每顆細胞各自朝游標方向彈射
-      const direction = normalizedDirection(piece, splitTarget);
-      // 原本球的移動速度（含目前慣性）會疊加到分離出去的球上，原本的球則短暫停住
-      const inheritVx = (piece.steerX || 0) + piece.vx;
-      const inheritVy = (piece.steerY || 0) + piece.vy;
-      piece.mass = halfMass;
-      piece.radius = radiusFromMass(halfMass);
-      piece.mergeAt = now + mergeDelay;
-      piece.vx = 0;
-      piece.vy = 0;
-      piece.steerX = 0;
-      piece.steerY = 0;
-      piece.stopUntil = now + CONFIG.splitPauseMs;
+      for (const piece of candidates) {
+        if (slots <= 0) break;
+        if (!state.playerPieces.includes(piece) || piece.mass < CONFIG.splitMinMass) continue;
 
-      const newPiece = createPlayerPiece(
-        piece.x + direction.x * piece.radius * 1.15,
-        piece.y + direction.y * piece.radius * 1.15,
-        halfMass,
-        {
+        const halfMass = piece.mass / 2;
+        const direction = normalizedDirection(piece, splitTarget);
+        const inheritVx = (piece.steerX || 0) + piece.vx;
+        const inheritVy = (piece.steerY || 0) + piece.vy;
+        const mergeDelay = getMergeDelay(halfMass);
+
+        piece.mass = halfMass;
+        piece.radius = radiusFromMass(halfMass);
+        piece.mergeAt = now + mergeDelay;
+        piece.vx = 0;
+        piece.vy = 0;
+        piece.steerX = 0;
+        piece.steerY = 0;
+        piece.stopUntil = now + CONFIG.splitPauseMs;
+
+        const newX = clamp(piece.x + direction.x * piece.radius * 1.15, piece.radius, CONFIG.worldWidth - piece.radius);
+        const newY = clamp(piece.y + direction.y * piece.radius * 1.15, piece.radius, CONFIG.worldHeight - piece.radius);
+        const newPiece = createPlayerPiece(newX, newY, halfMass, {
           vx: direction.x * CONFIG.splitLaunchSpeed + inheritVx,
           vy: direction.y * CONFIG.splitLaunchSpeed + inheritVy,
           mergeAt: now + mergeDelay,
           launchUntil: now + CONFIG.launchMs
-        }
-      );
-      newPieces.push(newPiece);
-    });
+        });
+        newPiece.prevX = newX;
+        newPiece.prevY = newY;
+        state.playerPieces.push(newPiece);
+        slots -= 1;
+        createdThisLevel += 1;
+        totalCreated += 1;
+      }
 
-    if (newPieces.length === 0) {
-      showToast(`質量不足，無法分裂`);
+      if (createdThisLevel === 0) break;
+    }
+
+    if (totalCreated === 0) {
+      showToast("質量不足，無法分裂");
       return;
     }
 
-    state.playerPieces.push(...newPieces);
+    state.playerPieces.forEach(piece => { piece.spawnProtectedUntil = 0; });
     sound.split();
     updateHUD(true);
   }
@@ -1172,7 +1202,7 @@
         vx: direction.x * CONFIG.ejectSpeed,
         vy: direction.y * CONFIG.ejectSpeed,
         mass: CONFIG.ejectMass,
-        radius: Math.max(4.5, radiusFromMass(CONFIG.ejectMass) * 0.42),
+        radius: Math.max(3, radiusFromMass(CONFIG.ejectMass) * 0.9),
         color: state.playerColor,
         life: 6,
         owner: "player"
@@ -1180,8 +1210,12 @@
       ejected = true;
     });
 
-    if (ejected) sound.eject();
-    else showToast(`質量不足，無法吐出`);
+    if (ejected) {
+      state.playerPieces.forEach(piece => { piece.spawnProtectedUntil = 0; });
+      sound.eject();
+    } else {
+      showToast(`質量不足，無法吐出`);
+    }
   }
 
   function updatePlayer(dt) {
@@ -1485,6 +1519,7 @@
       if (!other || other === bot) return;
       const distance = Math.sqrt(distanceSquared(bot, other));
       const gap = distance - bot.radius - other.radius;
+      if (now < (bot.spawnProtectedUntil || 0) || now < (other.spawnProtectedUntil || 0)) return;
       const massRatio = other.mass / Math.max(1, bot.mass);
       if (gap > vision) return;
 
@@ -1529,7 +1564,7 @@
     });
 
     // 質量不足以吃掉病毒的 AI 會把病毒視為分裂風險，避免直接撞上。
-    if (bot.mass > CONFIG.virusMass) {
+    if (bot.mass >= CONFIG.virusPopMass) {
       state.viruses.forEach(virus => {
         const distance = Math.sqrt(distanceSquared(bot, virus));
         const gap = distance - bot.radius - virus.radius;
@@ -1594,11 +1629,11 @@
 
     const targetMass = target.mass || CONFIG.foodMass;
     const distance = Math.sqrt(distanceSquared(bot, target));
-    if (distance > 560 * difficulty.splitDistance || bot.mass / 2 < targetMass * CONFIG.dashEatRatio || bot.mass < targetMass * 2.5) return;
+    if (distance > 560 * difficulty.splitDistance || bot.mass / 2 < targetMass * CONFIG.eatRatio || bot.mass < targetMass * 2.5) return;
 
     const direction = normalizedDirection(bot, target);
     const halfMass = bot.mass / 2;
-    const mergeDelay = getMergeDelay(getBotTeamPieces(bot.teamId).reduce((sum, piece) => sum + piece.mass, 0));
+    const mergeDelay = getMergeDelay(halfMass);
     bot.mass = halfMass;
     bot.radius = radiusFromMass(halfMass);
     bot.mergeAt = now + mergeDelay;
@@ -1625,6 +1660,7 @@
       stopUntil: 0,
       launchUntil: now + CONFIG.launchMs,
       mergeAt: now + mergeDelay,
+      spawnProtectedUntil: 0,
       lastSplitAt: now,
       thinkAt: now + 180,
       target,
@@ -1634,6 +1670,9 @@
     // 分裂出的新細胞從自己的生成座標開始計算掃掠碰撞，避免繼承母體的舊軌跡。
     teammate.prevX = teammate.x;
     teammate.prevY = teammate.y;
+    state.bots.forEach(piece => {
+      if (piece.teamId === bot.teamId) piece.spawnProtectedUntil = 0;
+    });
     state.bots.push(teammate);
   }
 
@@ -1669,13 +1708,16 @@
     const direction = normalizedDirection(bot, target);
     bot.mass -= CONFIG.ejectCost;
     bot.radius = radiusFromMass(bot.mass);
+    state.bots.forEach(piece => {
+      if (piece.teamId === bot.teamId) piece.spawnProtectedUntil = 0;
+    });
     state.ejectedMass.push({
       x: bot.x + direction.x * (bot.radius + 8),
       y: bot.y + direction.y * (bot.radius + 8),
       vx: direction.x * CONFIG.ejectSpeed,
       vy: direction.y * CONFIG.ejectSpeed,
       mass: CONFIG.ejectMass,
-      radius: Math.max(4.5, radiusFromMass(CONFIG.ejectMass) * 0.42),
+      radius: Math.max(3, radiusFromMass(CONFIG.ejectMass) * 0.9),
       color: bot.color,
       life: 6,
       owner: "bot",
@@ -1835,8 +1877,8 @@
           state.viruses.push(createVirus(
             virus.x + feedDirection.x * spawnDistance,
             virus.y + feedDirection.y * spawnDistance,
-            feedDirection.x * 850,
-            feedDirection.y * 850
+            feedDirection.x * CONFIG.virusShotSpeed,
+            feedDirection.y * CONFIG.virusShotSpeed
           ));
           virus.feedCount = 0;
         }
@@ -1849,7 +1891,7 @@
       }
 
       for (const piece of state.playerPieces) {
-        if (pellet.owner === "player" && pellet.life > 5.55) continue;
+        if (pellet.owner === "player" && pellet.life > 5.75) continue;
         if (piece.mass > pellet.mass && distanceSquared(piece, pellet) < (piece.radius + pellet.radius) ** 2) {
           piece.mass += pellet.mass;
           piece.radius = radiusFromMass(piece.mass);
@@ -1860,7 +1902,7 @@
 
       if (!eaten) {
         for (const bot of state.bots) {
-          if (pellet.owner === "bot" && pellet.ownerId === bot.teamId && pellet.life > 5.55) continue;
+          if (pellet.owner === "bot" && pellet.ownerId === bot.teamId && pellet.life > 5.75) continue;
           if (bot.mass > pellet.mass && distanceSquared(bot, pellet) < (bot.radius + pellet.radius) ** 2) {
             bot.mass += pellet.mass;
             bot.radius = radiusFromMass(bot.mass);
@@ -1898,25 +1940,31 @@
     const currentIndex = state.playerPieces.indexOf(piece);
     if (currentIndex < 0) return false;
     const availableSlots = CONFIG.maxPlayerPieces - state.playerPieces.length + 1;
-    const count = getVirusFragmentCount(piece.mass, availableSlots);
-    if (count < 2) return false;
+    const totalMass = piece.mass + CONFIG.virusMass;
+    const count = getVirusFragmentCount(totalMass, availableSlots);
 
-    const totalMass = piece.mass;
+    // 已達 16 顆時，病毒會被吃掉並提供 100 質量，不再造成額外爆裂。
+    if (count < 2) {
+      piece.mass = totalMass;
+      piece.radius = radiusFromMass(totalMass);
+      return true;
+    }
+
     const fragmentMass = totalMass / count;
-    const fragmentRadius = radiusFromMass(fragmentMass);
     const now = performance.now();
     const fragments = [];
     const baseAngle = Math.atan2(piece.y - virus.y, piece.x - virus.x);
-    const ringDistance = virus.radius + fragmentRadius * 0.72 + 8;
+    const ringDistance = virus.radius + radiusFromMass(fragmentMass) * 0.72 + 8;
 
     for (let i = 0; i < count; i += 1) {
       const angle = baseAngle + (Math.PI * 2 * i / count) + randomBetween(-0.08, 0.08);
+      const fragmentRadius = radiusFromMass(fragmentMass);
       const x = clamp(piece.x + Math.cos(angle) * ringDistance, fragmentRadius, CONFIG.worldWidth - fragmentRadius);
       const y = clamp(piece.y + Math.sin(angle) * ringDistance, fragmentRadius, CONFIG.worldHeight - fragmentRadius);
       const fragment = createPlayerPiece(x, y, fragmentMass, {
         vx: Math.cos(angle) * randomBetween(720, 1050),
         vy: Math.sin(angle) * randomBetween(720, 1050),
-        mergeAt: now + getMergeDelay(totalMass),
+        mergeAt: now + getMergeDelay(fragmentMass),
         launchUntil: now + CONFIG.launchMs
       });
       fragment.prevX = x;
@@ -1933,10 +1981,15 @@
     if (currentIndex < 0) return false;
     const teamCount = getBotTeamPieces(bot.teamId).length;
     const availableSlots = CONFIG.botMaxPiecesPerTeam - teamCount + 1;
-    const count = getVirusFragmentCount(bot.mass, availableSlots);
-    if (count < 2) return false;
+    const totalMass = bot.mass + CONFIG.virusMass;
+    const count = getVirusFragmentCount(totalMass, availableSlots);
 
-    const totalMass = bot.mass;
+    if (count < 2) {
+      bot.mass = totalMass;
+      bot.radius = radiusFromMass(totalMass);
+      return true;
+    }
+
     const fragmentMass = totalMass / count;
     const fragmentRadius = radiusFromMass(fragmentMass);
     const now = performance.now();
@@ -1959,10 +2012,11 @@
         radius: fragmentRadius,
         vx: Math.cos(angle) * randomBetween(720, 1050),
         vy: Math.sin(angle) * randomBetween(720, 1050),
-        mergeAt: now + getMergeDelay(totalMass),
+        mergeAt: now + getMergeDelay(fragmentMass),
         steerX: 0,
         steerY: 0,
         launchUntil: now + CONFIG.launchMs,
+        spawnProtectedUntil: 0,
         lastSplitAt: now,
         thinkAt: now + randomBetween(250, 650),
         target: null,
@@ -1979,10 +2033,10 @@
     // 體積小於病毒的細胞可以躲在病毒下方（不互動）；
     // 體積大於病毒的細胞一碰到就會爆裂成多顆小細胞，病毒也會消失。
     for (const piece of [...state.playerPieces]) {
-      if (!state.playerPieces.includes(piece) || piece.mass <= CONFIG.virusMass) continue;
+      if (!state.playerPieces.includes(piece) || piece.mass < CONFIG.virusPopMass) continue;
       for (let index = 0; index < state.viruses.length; index += 1) {
         const virus = state.viruses[index];
-        const reach = piece.radius + virus.radius * 0.6;
+        const reach = piece.radius + virus.radius;
         if (sweptDistanceSquared(piece, virus) <= reach * reach) {
           if (popPlayerPiece(piece, virus)) state.viruses.splice(index, 1);
           break;
@@ -1991,10 +2045,10 @@
     }
 
     for (const bot of [...state.bots]) {
-      if (!state.bots.includes(bot) || bot.mass <= CONFIG.virusMass) continue;
+      if (!state.bots.includes(bot) || bot.mass < CONFIG.virusPopMass) continue;
       for (let index = 0; index < state.viruses.length; index += 1) {
         const virus = state.viruses[index];
-        const reach = bot.radius + virus.radius * 0.6;
+        const reach = bot.radius + virus.radius;
         if (sweptDistanceSquared(bot, virus) <= reach * reach) {
           if (popBotPiece(bot, virus)) state.viruses.splice(index, 1);
           break;
@@ -2100,6 +2154,10 @@
   function updateGame(dt) {
     capturePreviousPositions();
     updatePlayer(dt);
+    if (state.ejectHeld && performance.now() - state.lastEjectAt >= CONFIG.ejectIntervalMs) {
+      ejectMass();
+      state.lastEjectAt = performance.now();
+    }
     updateBots(dt);
     updateViruses(dt);
     consumeFood();
@@ -2607,12 +2665,29 @@
 
     if (event.code === "Space") {
       event.preventDefault();
-      if (!event.repeat) splitPlayer();
+      if (!event.repeat) splitPlayer(1);
       return;
     }
 
-    if (event.key.toLowerCase() === "w") {
+    const key = event.key.toLowerCase();
+    if (key === "q") {
+      if (!event.repeat) splitPlayer(2);
+      return;
+    }
+    if (key === "r") {
+      if (!event.repeat) splitPlayer(3);
+      return;
+    }
+    if (event.key === "Control") {
+      if (!event.repeat) splitPlayer(4);
+      return;
+    }
+    if (key === "w") {
       if (!event.repeat) ejectMass();
+      return;
+    }
+    if (key === "e") {
+      state.ejectHeld = true;
       return;
     }
 
@@ -2624,6 +2699,7 @@
 
   function handleKeyUp(event) {
     state.keys.delete(event.key);
+    if (event.key.toLowerCase() === "e") state.ejectHeld = false;
   }
 
   function handleVisibilityChange() {
