@@ -31,10 +31,10 @@
     ejectSpeed: 340,
     splitLaunchSpeed: 850,
     splitPauseMs: 0,
-    spawnProtectionMs: 3000,
+    spawnProtectionMs: 1800,
     steerResponse: 16,
-    playerSpeed: 220,
-    botSpeed: 220,
+    playerSpeed: 280,
+    botSpeed: 280,
     botRespawnMs: 3000,
     botVisionBase: 620,
     botChaseMinMs: 4500,
@@ -562,12 +562,15 @@
   }
 
   function canEatCell(big, small) {
-    if (!big || !small || big.mass < small.mass * getEatRatio()) return false;
+    if (!big || !small || big === small || big.mass < small.mass * getEatRatio()) return false;
     const now = performance.now();
-    if (now < (big.spawnProtectedUntil || 0) || now < (small.spawnProtectedUntil || 0)) return false;
-    // 必須有足夠的圓形覆蓋才會吞食，避免只擦到外緣便瞬間吃掉。
-    const captureDistance = Math.max(0, big.radius - small.radius * 0.35);
-    return sweptDistanceSquared(big, small) <= captureDistance * captureDistance;
+    // 出生保護只保護被追逐的一方；受保護的大球仍可正常吞食其他細胞。
+    if (now < (small.spawnProtectedUntil || 0)) return false;
+    // 比舊判定稍微寬容，減少已明顯重疊卻未觸發吞食的情況。
+    const captureDistance = Math.max(0, big.radius - small.radius * 0.25);
+    const tolerance = Math.max(2, small.radius * 0.02);
+    const allowedDistance = captureDistance + tolerance;
+    return sweptDistanceSquared(big, small) <= allowedDistance * allowedDistance;
   }
 
   // FFA 自動合併：30 秒起，每 100 單位半徑再增加約 2 秒。
@@ -1154,8 +1157,8 @@
         piece.steerY = 0;
         piece.stopUntil = now + CONFIG.splitPauseMs;
 
-        const newX = clamp(piece.x + direction.x * piece.radius * 1.15, piece.radius, CONFIG.worldWidth - piece.radius);
-        const newY = clamp(piece.y + direction.y * piece.radius * 1.15, piece.radius, CONFIG.worldHeight - piece.radius);
+        const newX = clamp(piece.x + direction.x * piece.radius * 1.9, piece.radius, CONFIG.worldWidth - piece.radius);
+        const newY = clamp(piece.y + direction.y * piece.radius * 1.9, piece.radius, CONFIG.worldHeight - piece.radius);
         const newPiece = createPlayerPiece(newX, newY, halfMass, {
           vx: direction.x * CONFIG.splitLaunchSpeed + inheritVx,
           vy: direction.y * CONFIG.splitLaunchSpeed + inheritVy,
@@ -1519,7 +1522,7 @@
       if (!other || other === bot) return;
       const distance = Math.sqrt(distanceSquared(bot, other));
       const gap = distance - bot.radius - other.radius;
-      if (now < (bot.spawnProtectedUntil || 0) || now < (other.spawnProtectedUntil || 0)) return;
+      if (now < (other.spawnProtectedUntil || 0)) return;
       const massRatio = other.mass / Math.max(1, bot.mass);
       if (gap > vision) return;
 
@@ -1649,8 +1652,8 @@
     const teammate = {
       ...bot,
       id: botPieceSequence++,
-      x: clamp(bot.x + direction.x * bot.radius * 1.12, bot.radius, CONFIG.worldWidth - bot.radius),
-      y: clamp(bot.y + direction.y * bot.radius * 1.12, bot.radius, CONFIG.worldHeight - bot.radius),
+      x: clamp(bot.x + direction.x * bot.radius * 1.9, bot.radius, CONFIG.worldWidth - bot.radius),
+      y: clamp(bot.y + direction.y * bot.radius * 1.9, bot.radius, CONFIG.worldHeight - bot.radius),
       mass: halfMass,
       radius: radiusFromMass(halfMass),
       vx: direction.x * CONFIG.splitLaunchSpeed + botInheritVx,
@@ -1954,13 +1957,20 @@
     const now = performance.now();
     const fragments = [];
     const baseAngle = Math.atan2(piece.y - virus.y, piece.x - virus.x);
-    const ringDistance = virus.radius + radiusFromMass(fragmentMass) * 0.72 + 8;
+    const fragmentRadius = radiusFromMass(fragmentMass);
+    const ringDistance = Math.max(
+      virus.radius + fragmentRadius * 0.72 + 8,
+      fragmentRadius / Math.sin(Math.PI / count) + 1
+    );
+    const centerPadX = Math.min(fragmentRadius + ringDistance, CONFIG.worldWidth / 2);
+    const centerPadY = Math.min(fragmentRadius + ringDistance, CONFIG.worldHeight / 2);
+    const spawnCenterX = clamp(piece.x, centerPadX, CONFIG.worldWidth - centerPadX);
+    const spawnCenterY = clamp(piece.y, centerPadY, CONFIG.worldHeight - centerPadY);
 
     for (let i = 0; i < count; i += 1) {
       const angle = baseAngle + (Math.PI * 2 * i / count) + randomBetween(-0.08, 0.08);
-      const fragmentRadius = radiusFromMass(fragmentMass);
-      const x = clamp(piece.x + Math.cos(angle) * ringDistance, fragmentRadius, CONFIG.worldWidth - fragmentRadius);
-      const y = clamp(piece.y + Math.sin(angle) * ringDistance, fragmentRadius, CONFIG.worldHeight - fragmentRadius);
+      const x = clamp(spawnCenterX + Math.cos(angle) * ringDistance, fragmentRadius, CONFIG.worldWidth - fragmentRadius);
+      const y = clamp(spawnCenterY + Math.sin(angle) * ringDistance, fragmentRadius, CONFIG.worldHeight - fragmentRadius);
       const fragment = createPlayerPiece(x, y, fragmentMass, {
         vx: Math.cos(angle) * randomBetween(720, 1050),
         vy: Math.sin(angle) * randomBetween(720, 1050),
@@ -1994,13 +2004,20 @@
     const fragmentRadius = radiusFromMass(fragmentMass);
     const now = performance.now();
     const baseAngle = Math.atan2(bot.y - virus.y, bot.x - virus.x);
-    const ringDistance = virus.radius + fragmentRadius * 0.72 + 8;
+    const ringDistance = Math.max(
+      virus.radius + fragmentRadius * 0.72 + 8,
+      fragmentRadius / Math.sin(Math.PI / count) + 1
+    );
+    const centerPadX = Math.min(fragmentRadius + ringDistance, CONFIG.worldWidth / 2);
+    const centerPadY = Math.min(fragmentRadius + ringDistance, CONFIG.worldHeight / 2);
+    const spawnCenterX = clamp(bot.x, centerPadX, CONFIG.worldWidth - centerPadX);
+    const spawnCenterY = clamp(bot.y, centerPadY, CONFIG.worldHeight - centerPadY);
     const fragments = [];
 
     for (let i = 0; i < count; i += 1) {
       const angle = baseAngle + (Math.PI * 2 * i / count) + randomBetween(-0.08, 0.08);
-      const x = clamp(bot.x + Math.cos(angle) * ringDistance, fragmentRadius, CONFIG.worldWidth - fragmentRadius);
-      const y = clamp(bot.y + Math.sin(angle) * ringDistance, fragmentRadius, CONFIG.worldHeight - fragmentRadius);
+      const x = clamp(spawnCenterX + Math.cos(angle) * ringDistance, fragmentRadius, CONFIG.worldWidth - fragmentRadius);
+      const y = clamp(spawnCenterY + Math.sin(angle) * ringDistance, fragmentRadius, CONFIG.worldHeight - fragmentRadius);
       const fragment = {
         ...bot,
         id: botPieceSequence++,
@@ -2070,33 +2087,45 @@
     state.bots.forEach(decay);
   }
 
-  // 冷卻中的同隊細胞不會重疊成一團，而是互相輕推開。
+  // 分裂／病毒爆裂後的同隊細胞應保持分離；多輪校正也處理中心完全重合的情況。
   function separateCoolingPieces(list, sameGroup) {
     const now = performance.now();
-    for (let i = 0; i < list.length; i += 1) {
-      for (let j = i + 1; j < list.length; j += 1) {
-        const a = list[i];
-        const b = list[j];
-        if (!sameGroup(a, b)) continue;
-        if (now >= Math.max(a.mergeAt || 0, b.mergeAt || 0)) continue;
-        if (now < (a.launchUntil || 0) || now < (b.launchUntil || 0)) continue;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const distance = Math.hypot(dx, dy) || 0.001;
-        const minDistance = a.radius + b.radius;
-        if (distance >= minDistance) continue;
-        const push = (minDistance - distance) * 0.35;
-        const total = a.mass + b.mass;
-        const nx = dx / distance;
-        const ny = dy / distance;
-        a.x -= nx * push * (b.mass / total);
-        a.y -= ny * push * (b.mass / total);
-        b.x += nx * push * (a.mass / total);
-        b.y += ny * push * (a.mass / total);
-        a.x = clamp(a.x, a.radius, CONFIG.worldWidth - a.radius);
-        a.y = clamp(a.y, a.radius, CONFIG.worldHeight - a.radius);
-        b.x = clamp(b.x, b.radius, CONFIG.worldWidth - b.radius);
-        b.y = clamp(b.y, b.radius, CONFIG.worldHeight - b.radius);
+    for (let pass = 0; pass < 4; pass += 1) {
+      for (let i = 0; i < list.length; i += 1) {
+        for (let j = i + 1; j < list.length; j += 1) {
+          const a = list[i];
+          const b = list[j];
+          if (!sameGroup(a, b)) continue;
+          if (now >= Math.max(a.mergeAt || 0, b.mergeAt || 0)) continue;
+
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let distance = Math.hypot(dx, dy);
+          const minDistance = a.radius + b.radius + 1.5;
+          if (distance >= minDistance) continue;
+
+          // 完全同座標時建立固定分離方向，避免原本 0 向量導致永遠推不開。
+          if (distance < 0.001) {
+            const angle = (i + 1) * 2.399963229728653 + (j + 1) * 0.7548776662466927;
+            dx = Math.cos(angle);
+            dy = Math.sin(angle);
+            distance = 1;
+          }
+
+          const overlap = minDistance - distance;
+          const correction = overlap * 0.62;
+          const total = Math.max(1, a.mass + b.mass);
+          const nx = dx / distance;
+          const ny = dy / distance;
+          a.x -= nx * correction * (b.mass / total);
+          a.y -= ny * correction * (b.mass / total);
+          b.x += nx * correction * (a.mass / total);
+          b.y += ny * correction * (a.mass / total);
+          a.x = clamp(a.x, a.radius, CONFIG.worldWidth - a.radius);
+          a.y = clamp(a.y, a.radius, CONFIG.worldHeight - a.radius);
+          b.x = clamp(b.x, b.radius, CONFIG.worldWidth - b.radius);
+          b.y = clamp(b.y, b.radius, CONFIG.worldHeight - b.radius);
+        }
       }
     }
   }
@@ -2489,6 +2518,18 @@
       );
       ctx.fillStyle = "rgba(255, 255, 255, .34)";
       ctx.fill();
+    }
+
+    if (performance.now() < (cell.spawnProtectedUntil || 0)) {
+      ctx.save();
+      ctx.globalAlpha = 0.72 + Math.sin(performance.now() * 0.012) * 0.12;
+      ctx.strokeStyle = "rgba(175, 247, 255, .98)";
+      ctx.lineWidth = Math.max(2, radius * 0.045);
+      ctx.setLineDash([Math.max(5, radius * 0.22), Math.max(3, radius * 0.12)]);
+      ctx.beginPath();
+      ctx.arc(cell.x, cell.y, radius + Math.max(5, radius * 0.1), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
     }
 
     if (radius > 20) {
