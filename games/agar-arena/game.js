@@ -195,6 +195,7 @@
     gameActive: false,
     paused: false,
     ended: false,
+    firstPlaceNotified: false,
     runStartAt: 0,
     runBestMass: CONFIG.startMass,
     lastFrameAt: 0,
@@ -562,15 +563,17 @@
   }
 
   function canEatCell(big, small) {
-    if (!big || !small || big === small || big.mass < small.mass * getEatRatio()) return false;
+    if (!big || !small || big === small || big.mass + 1e-9 < small.mass * getEatRatio()) return false;
     const now = performance.now();
     // 出生保護只保護被追逐的一方；受保護的大球仍可正常吞食其他細胞。
     if (now < (small.spawnProtectedUntil || 0)) return false;
-    // 比舊判定稍微寬容，減少已明顯重疊卻未觸發吞食的情況。
-    const captureDistance = Math.max(0, big.radius - small.radius * 0.25);
-    const tolerance = Math.max(2, small.radius * 0.02);
+    // 以大球的有效吞食半徑判定，額外留少量網格／幀間容差，避免視覺已貼合卻漏判。
+    const captureDistance = Math.max(0, big.radius - small.radius * 0.12);
+    const tolerance = Math.max(4, small.radius * 0.08);
     const allowedDistance = captureDistance + tolerance;
-    return sweptDistanceSquared(big, small) <= allowedDistance * allowedDistance;
+    const pathDistance = sweptDistanceSquared(big, small);
+    const currentDistance = distanceSquared(big, small);
+    return Math.min(pathDistance, currentDistance) <= allowedDistance * allowedDistance;
   }
 
   // FFA 自動合併：30 秒起，每 100 單位半徑再增加約 2 秒。
@@ -691,8 +694,14 @@
     };
   }
 
-  function createVirus(x = null, y = null, vx = 0, vy = 0) {
+  function getRandomVirusRadius() {
+    // 病毒質量仍維持標準 100；僅隨機化外觀／碰撞大小，讓地圖不再全是同尺寸小病毒。
+    return radiusFromMass(CONFIG.virusMass) * randomBetween(0.9, 1.6);
+  }
+
+  function createVirus(x = null, y = null, vx = 0, vy = 0, radiusOverride = null) {
     const point = x === null || y === null ? randomPointAwayFromPlayer(420) : { x, y };
+    const virusRadius = Number.isFinite(radiusOverride) ? radiusOverride : getRandomVirusRadius();
     const virusX = clamp(point.x, 70, CONFIG.worldWidth - 70);
     const virusY = clamp(point.y, 70, CONFIG.worldHeight - 70);
     return {
@@ -701,7 +710,8 @@
       prevX: virusX,
       prevY: virusY,
       mass: CONFIG.virusMass,
-      radius: radiusFromMass(CONFIG.virusMass),
+      radius: virusRadius,
+      sizeScale: virusRadius / radiusFromMass(CONFIG.virusMass),
       color: "#72d96b",
       feedCount: 0,
       vx,
@@ -997,6 +1007,7 @@
     state.paused = false;
     state.ended = false;
     state.won = false;
+    state.firstPlaceNotified = false;
     state.runStartAt = performance.now();
     state.lastHudAt = 0;
     state.lastFrameAt = 0;
@@ -1015,7 +1026,7 @@
     updateHUD(true);
     updateSoundControls();
     sound.click();
-    showToast(`達 ${CONFIG.winMass.toLocaleString("en-US")} 並登頂即獲勝`);
+    showToast(`達 ${CONFIG.winMass.toLocaleString("en-US")} 並登頂後，仍可繼續遊玩`);
   }
 
   function pause(force) {
@@ -1875,13 +1886,14 @@
         virus.feedCount += 1;
         const feedDirection = normalizedDirection(virus, { x: virus.x + pellet.vx, y: virus.y + pellet.vy });
         if (virus.feedCount >= CONFIG.virusFeedCount && state.viruses.length < CONFIG.maxVirusCount) {
-          const childRadius = radiusFromMass(CONFIG.virusMass);
+          const childRadius = getRandomVirusRadius();
           const spawnDistance = virus.radius + childRadius + 8;
           state.viruses.push(createVirus(
             virus.x + feedDirection.x * spawnDistance,
             virus.y + feedDirection.y * spawnDistance,
             feedDirection.x * CONFIG.virusShotSpeed,
-            feedDirection.y * CONFIG.virusShotSpeed
+            feedDirection.y * CONFIG.virusShotSpeed,
+            childRadius
           ));
           virus.feedCount = 0;
         }
@@ -2046,30 +2058,59 @@
     return true;
   }
 
+  function canConsumeVirusSafely(cell, pieceCount, maxPieces) {
+    return Boolean(cell) && cell.mass >= CONFIG.virusPopMass && pieceCount >= maxPieces;
+  }
+
+  function getVirusDisplayState() {
+    if (!state.gameActive || state.playerPieces.length === 0) return "cannot-eat";
+    const largestMass = state.playerPieces.reduce((largest, piece) => Math.max(largest, piece.mass), 0);
+    if (largestMass < CONFIG.virusPopMass) return "can-hide";
+    if (canConsumeVirusSafely({ mass: largestMass }, state.playerPieces.length, CONFIG.maxPlayerPieces)) return "can-eat";
+    return "cannot-eat";
+  }
+
+  function consumeVirus(cell, virus) {
+    cell.mass += virus.mass;
+    cell.radius = radiusFromMass(cell.mass);
+  }
+
   function resolveVirusCollisions() {
-    // 體積小於病毒的細胞可以躲在病毒下方（不互動）；
-    // 體積大於病毒的細胞一碰到就會爆裂成多顆小細胞，病毒也會消失。
+    // 低於爆裂門檻可躲在病毒下；滿 16 顆時，大細胞可安全吃掉病毒並獲得病毒質量。
     for (const piece of [...state.playerPieces]) {
-      if (!state.playerPieces.includes(piece) || piece.mass < CONFIG.virusPopMass) continue;
+      if (!state.playerPieces.includes(piece)) continue;
       for (let index = 0; index < state.viruses.length; index += 1) {
         const virus = state.viruses[index];
         const reach = piece.radius + virus.radius;
-        if (sweptDistanceSquared(piece, virus) <= reach * reach) {
-          if (popPlayerPiece(piece, virus)) state.viruses.splice(index, 1);
-          break;
+        if (sweptDistanceSquared(piece, virus) > reach * reach) continue;
+        if (piece.mass < CONFIG.virusPopMass) break;
+
+        if (canConsumeVirusSafely(piece, state.playerPieces.length, CONFIG.maxPlayerPieces)) {
+          consumeVirus(piece, virus);
+          state.viruses.splice(index, 1);
+        } else if (popPlayerPiece(piece, virus)) {
+          state.viruses.splice(index, 1);
         }
+        break;
       }
     }
 
     for (const bot of [...state.bots]) {
-      if (!state.bots.includes(bot) || bot.mass < CONFIG.virusPopMass) continue;
+      if (!state.bots.includes(bot)) continue;
       for (let index = 0; index < state.viruses.length; index += 1) {
         const virus = state.viruses[index];
         const reach = bot.radius + virus.radius;
-        if (sweptDistanceSquared(bot, virus) <= reach * reach) {
-          if (popBotPiece(bot, virus)) state.viruses.splice(index, 1);
-          break;
+        if (sweptDistanceSquared(bot, virus) > reach * reach) continue;
+        if (bot.mass < CONFIG.virusPopMass) break;
+
+        const teamPieceCount = state.bots.reduce((count, piece) => count + (piece.teamId === bot.teamId ? 1 : 0), 0);
+        if (canConsumeVirusSafely(bot, teamPieceCount, CONFIG.botMaxPiecesPerTeam)) {
+          consumeVirus(bot, virus);
+          state.viruses.splice(index, 1);
+        } else if (popBotPiece(bot, virus)) {
+          state.viruses.splice(index, 1);
         }
+        break;
       }
     }
   }
@@ -2211,12 +2252,15 @@
       return;
     }
 
-    // 質量達標且為第一名就獲勝
+    // 達標並登頂後不結束遊戲；持續遊玩，失去第一名後再次登頂也會重新提示。
     const rivalTeams = getRanking().filter(entry => !entry.player);
-    if (currentMass >= CONFIG.winMass && rivalTeams.every(team => team.mass < currentMass)) {
+    const isFirstPlace = currentMass >= CONFIG.winMass && rivalTeams.every(team => team.mass < currentMass);
+    if (isFirstPlace && !state.firstPlaceNotified) {
       updateHUD(true);
-      finishGame(true);
-      return;
+      showToast("恭喜登頂！你仍可繼續遊玩，挑戰更高質量！");
+      state.firstPlaceNotified = true;
+    } else if (!isFirstPlace) {
+      state.firstPlaceNotified = false;
     }
 
     updateHUD();
@@ -2336,8 +2380,36 @@
 
   function drawVirus(virus) {
     const radius = virus.radius;
+    const displayState = getVirusDisplayState();
+    const palettes = {
+      "cannot-eat": {
+        glow: "rgba(92, 231, 104, .35)",
+        highlight: "#e1ffc1",
+        middle: "#91ef7b",
+        edge: "#319e55",
+        stroke: "#d8ffc0",
+        ring: "rgba(27, 116, 64, .56)"
+      },
+      "can-eat": {
+        glow: "rgba(176, 112, 68, .42)",
+        highlight: "#f7dfbf",
+        middle: "#bd875c",
+        edge: "#70452e",
+        stroke: "#f1c79e",
+        ring: "rgba(92, 49, 28, .62)"
+      },
+      "can-hide": {
+        glow: "rgba(235, 246, 250, .52)",
+        highlight: "#ffffff",
+        middle: "#edf4f7",
+        edge: "#aebfc8",
+        stroke: "#ffffff",
+        ring: "rgba(112, 137, 150, .55)"
+      }
+    };
+    const palette = palettes[displayState] || palettes["cannot-eat"];
     ctx.save();
-    ctx.shadowColor = "rgba(92, 231, 104, .35)";
+    ctx.shadowColor = palette.glow;
     ctx.shadowBlur = 12;
     const spikes = 20;
     ctx.beginPath();
@@ -2353,18 +2425,18 @@
       virus.x - radius * 0.28, virus.y - radius * 0.32, radius * 0.04,
       virus.x, virus.y, radius
     );
-    gradient.addColorStop(0, "#e1ffc1");
-    gradient.addColorStop(0.42, "#91ef7b");
-    gradient.addColorStop(1, "#319e55");
+    gradient.addColorStop(0, palette.highlight);
+    gradient.addColorStop(0.42, palette.middle);
+    gradient.addColorStop(1, palette.edge);
     ctx.fillStyle = gradient;
     ctx.fill();
     ctx.shadowBlur = 0;
-    ctx.strokeStyle = "#d8ffc0";
+    ctx.strokeStyle = palette.stroke;
     ctx.lineWidth = Math.max(1.8, radius * 0.075);
     ctx.stroke();
     ctx.beginPath();
     ctx.arc(virus.x, virus.y, radius * 0.43, 0, Math.PI * 2);
-    ctx.strokeStyle = "rgba(27, 116, 64, .56)";
+    ctx.strokeStyle = palette.ring;
     ctx.lineWidth = Math.max(1.4, radius * 0.055);
     ctx.stroke();
     ctx.restore();
